@@ -1,9 +1,17 @@
 #pragma once
 
+/** \file processor_interface.h \brief Source-data processing interface. */
+
 #include <filesystem>
 #include "types/oracle_card.h"
 
 namespace magindex::processor {
+    /**
+     * \brief Interface for converting source files into Magindex model values.
+     *
+     * The input path is interpreted by the concrete processor. Implementations
+     * add parsed Oracle cards and sets to the supplied output maps.
+     */
     class ProcessorBase {
     public:
         ProcessorBase() = default;
@@ -11,14 +19,11 @@ namespace magindex::processor {
         virtual ~ProcessorBase() = default;
 
         /**
-         * Process incoming cards given a path. Left ambigious to allow different implementations to interpret
-         * the path according to their approach. For example the importer may bring in multiple files so the process path
-         * may be the files parent directory. Typically, the path will just be a single file.
-         *
-         * @param path The path to process
-         * @param targetSets The sets we want to update. If specified, only cards from the given sets will be processed. Leave empty to process all cards
-         * @param OUTCards The output cards we process
-         * @param OUTSets The sets we have among our processed OUTCards.
+         * \brief Process source data into Oracle-card and set records.
+         * \param path Input file or processor-specific source path.
+         * \param targetSets Optional set IDs or codes to include. Empty means no set filter.
+         * \param OUTCards Receives cards keyed by Oracle ID.
+         * \param OUTSets Receives sets represented by the processed cards.
          */
         virtual void Process(const std::filesystem::path& path, const std::set<std::string>& targetSets, std::map<std::string, types::OracleCard>& OUTCards, std::map<std::string, types::OracleSet>& OUTSets) =
         0;

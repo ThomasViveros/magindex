@@ -86,7 +86,15 @@ namespace {
     Colors ParseColors(const json &object, const char *field) {
         Colors result = Color::NA;
 
-        for (const std::string &color: StringArray(object, field)) {
+        std::vector<std::string> rawColors = StringArray(object, field);
+
+        //Scryfall represents colorless with an empty array (at least for colors and color_identity fields)
+        if (rawColors.empty()) {
+            result |= Color::Colorless;
+            return result;
+        }
+
+        for (const std::string &color: rawColors) {
             if (color.size() != 1)
                 throw std::runtime_error("Every color entry must be a one-character color code");
 

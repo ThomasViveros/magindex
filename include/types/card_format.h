@@ -1,5 +1,7 @@
 #pragma once
 
+/** \file card_format.h \brief Human-readable card formatting helper. */
+
 #include "types/card.h"
 
 #include <array>
@@ -53,7 +55,11 @@ namespace magindex::types {
         }
     }
 
-    // Formats a card and its nested faces as a readable, multiline debug view.
+    /**
+     * \brief Format a combined card record as a readable multi-line string.
+     * \param card Card and face data to format.
+     * \return Human-readable debug representation.
+     */
     inline std::string FormatCard(const Card &card) {
         std::ostringstream out;
         out << "Card: " << detail::Display(card.Name) << '\n'

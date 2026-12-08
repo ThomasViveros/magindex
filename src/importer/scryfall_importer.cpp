@@ -569,20 +569,14 @@ namespace magindex::importer {
         return std::string(encoded.get());
     }
 
-    std::string makeScryfallSearchUrl(CURL *curl, const std::string& query,
-                                      bool includeMultilingual = false,
-                                      bool includeVariations = false) {
+    std::string makeScryfallSearchUrl(CURL *curl, const std::string& query) {
         if (query.empty())
             throw std::invalid_argument("Cannot build a Scryfall search URL for an empty query");
         CurlUrlHandle url_handle(curl_url());
         if (!url_handle)
             throw std::runtime_error("Failed to create URL handle");
         const std::string escapedQuery = encodeURL(curl, query);
-        std::string queryParam = "unique=prints";
-        if (includeMultilingual)
-            queryParam += "&include_multilingual=true";
-        if (includeVariations)
-            queryParam += "&include_variations=true";
+        std::string queryParam = "unique=prints&include_extras=true&include_variations=true";
         queryParam += "&q=" + escapedQuery;
         CURLUcode result = curl_url_set(url_handle.get(), CURLUPART_URL,
                                         "https://api.scryfall.com/cards/search", 0);
@@ -614,7 +608,7 @@ namespace magindex::importer {
     std::string makeScryfallOracleIdUrl(CURL *curl, const std::string& oracleId) {
         if (oracleId.empty())
             throw std::invalid_argument("Oracle ID cannot be empty");
-        return makeScryfallSearchUrl(curl, "oracleid:" + oracleId, false, true);
+        return makeScryfallSearchUrl(curl, "oracleid:" + oracleId);
     }
 
     json RequestPage(CURL *curl, const std::string& url) {
@@ -775,7 +769,7 @@ namespace magindex::importer {
 
         SaveCardsInJson(importFilePath, OUTCards);
 
-        return ImportResult{importFilePath, PatchSets{}};
+        return ImportResult{importFilePath, PatchSets{}, std::move(setMetadata)};
     }
 
     ImportResult ScryfallImporter::ImportCardForPatch(const std::filesystem::path &directory, const std::string& oracleId) {
@@ -788,8 +782,7 @@ namespace magindex::importer {
 
         json OUTCards = json::array();
 
-        // Query by Oracle ID and retain every print, including multilingual and
-        // variation records, so CardReplacement can rebuild the complete card.
+        // Include variation records when replacing the card's printings.
         CurlHandle curl(curl_easy_init());
         if (!curl)
             throw std::runtime_error("Failed to create CURL handle");
@@ -799,14 +792,16 @@ namespace magindex::importer {
         if (!CrawlPages(curl.get(), url, OUTCards, std::nullopt))
             throw std::runtime_error("Scryfall did not return all pages for Oracle ID: " + oracleId);
 
+        std::vector<SetMetadata> setMetadata;
+        if (!OUTCards.empty())
+            GetSetMetadata(setMetadata);
         SaveCardsInJson(importFilePath, OUTCards);
 
-        return ImportResult{importFilePath, PatchCards{}};
+        return ImportResult{importFilePath, PatchCards{}, std::move(setMetadata)};
     }
 
     ImportResult ScryfallImporter::ImportCardsForUpdate(const std::filesystem::path& directory,
-        const std::map<std::string, uint64_t>& TrackedSets,
-        const std::set<std::string>& SetTypesToIgnore) {
+        const std::map<std::string, std::uint64_t>& TrackedSets) {
 
         std::vector<SetMetadata> setMetadata;
         GetSetMetadata(setMetadata);
@@ -818,41 +813,40 @@ namespace magindex::importer {
         std::filesystem::path bulkImportFilepath = directory / bulkDataFileName;
 
         std::vector<std::string> setsToUpdate;
+        std::uint64_t expectedCards = 0;
 
-        for (auto &set: setMetadata) {
-            if (SetTypesToIgnore.contains(set.setType)) {
-                continue;
-            }
-
-            if (auto it = TrackedSets.find(set.id); it != TrackedSets.end()) {
-                //Currently not checking if our count is greater or less than, typically our count would be less than
-                //but perhaps its worth clarifying as we may need to remove a card
-                if (it->second != set.cardCount) {
-                    setsToUpdate.emplace_back(set.code);
-                }
-            } else {
-                //If we dont have the set tracked at all add it.
+        for (const auto& set : setMetadata) {
+            const auto tracked = TrackedSets.find(set.id);
+            const auto localCount = tracked == TrackedSets.end() ? 0 : tracked->second;
+            if (localCount != set.cardCount) {
                 setsToUpdate.emplace_back(set.code);
+                expectedCards += set.cardCount;
             }
         }
 
         if (setsToUpdate.empty()) {
             //We are all up to date
             LogInfo("No sets need an incremental update");
-            return ImportResult(NoUpdate{});
+            return ImportResult{NoUpdate{}, std::move(setMetadata)};
         }
 
-        //If we have to update all sets, do a total reset
-        if (setsToUpdate.size() == setMetadata.size()) {
-            LogInfo("All sets need updating, switching to total reset");
+        if (TrackedSets.empty() || setsToUpdate.size() == setMetadata.size()) {
+            LogInfo("Importing the complete bulk snapshot");
 
             BulkMetadata bulkMetadata = GetBulkMetadata();
             GetBulkData(bulkMetadata.jsonl_download_uri, bulkImportFilepath);
 
-            return ImportResult{bulkImportFilepath, TotalReset{}};
+            return ImportResult{bulkImportFilepath, TotalReset{}, std::move(setMetadata)};
         }
 
         LogInfo("Found " + std::to_string(setsToUpdate.size()) + " sets to update");
+        const auto importBulkPatch = [&]() {
+            BulkMetadata bulkMetadata = GetBulkMetadata();
+            GetBulkData(bulkMetadata.jsonl_download_uri, bulkImportFilepath);
+            return ImportResult{bulkImportFilepath, PatchSets{std::move(setsToUpdate)}, std::move(setMetadata)};
+        };
+        if (expectedCards > MAX_CARD_COUNT_FOR_INCREMENTAL_UPDATE)
+            return importBulkPatch();
 
         // Retrieve the cards for sets that need an update.
         CurlHandle curl(curl_easy_init());
@@ -866,22 +860,19 @@ namespace magindex::importer {
             //Switch to bulk update.
             LogInfo("Incremental result exceeds threshold; switching to bulk update");
 
-            BulkMetadata bulkMetadata = GetBulkMetadata();
-            GetBulkData(bulkMetadata.jsonl_download_uri, bulkImportFilepath);
-
-            return ImportResult(bulkImportFilepath, PatchSets{setsToUpdate});
+            return importBulkPatch();
         }
 
         if (allCards.empty()) {
             //We didnt get any cards. Scryfall potentially listed new sets with no leaked cards
             LogInfo("No cards returned for the selected sets");
-            return ImportResult{NoUpdate{}};
+            return ImportResult{NoUpdate{}, std::move(setMetadata)};
         }
 
         SaveCardsInJson(importFilePath, allCards);
 
         LogInfo("Prepared incremental update with " + std::to_string(allCards.size()) + " cards");
 
-        return ImportResult{importFilePath, PatchSets{}};
+        return ImportResult{importFilePath, PatchSets{}, std::move(setMetadata)};
     }
 }

@@ -2,7 +2,6 @@
 
 #include <filesystem>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -31,7 +30,7 @@ namespace magindex::api::detail {
     public:
         UpdateService(Context& context, std::filesystem::path environmentPath);
 
-        void Update(const std::set<std::string>& setTypesToIgnore);
+        void Update();
         void PatchSet(const std::string& setIdOrCode);
         void PatchCard(const std::string& oracleId);
 

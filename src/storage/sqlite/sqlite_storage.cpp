@@ -24,7 +24,7 @@
 using namespace magindex::types;
 
 namespace {
-    constexpr int SCHEMA_VERSION = 1;
+    constexpr int SCHEMA_VERSION = 2;
 
     using QueryValue = std::variant<std::string, int, double>;
 
@@ -49,8 +49,9 @@ namespace {
         throw std::invalid_argument("Invalid rarity value");
     }
 
-    void BindQueryValues(SQLite::Statement &statement, const std::vector<QueryValue> &values) {
-        int index = 1;
+    void BindQueryValues(SQLite::Statement &statement, const std::vector<QueryValue> &values,
+                         int firstIndex = 1) {
+        int index = firstIndex;
         for (const auto &value : values) {
             std::visit([&](const auto &item) { statement.bind(index++, item); }, value);
         }
@@ -121,20 +122,30 @@ namespace {
         return value.str();
     }
 
-    void CreateSchema(SQLite::Database &database) {
-        int currentVersion = 0; {
-            SQLite::Statement versionQuery(database, "PRAGMA user_version");
-            if (!versionQuery.executeStep())
-                throw std::runtime_error("Unable to read SQLite schema version");
-            currentVersion = versionQuery.getColumn(0).getInt();
-        }
+    int ReadSchemaVersion(SQLite::Database &database) {
+        SQLite::Statement versionQuery(database, "PRAGMA user_version");
+        if (!versionQuery.executeStep())
+            throw std::runtime_error("Unable to read SQLite schema version");
+        return versionQuery.getColumn(0).getInt();
+    }
 
+    void CreateSchema(SQLite::Database &database) {
+        if (ReadSchemaVersion(database) == SCHEMA_VERSION)
+            return;
+
+        SQLite::Transaction transaction(database, SQLite::TransactionBehavior::IMMEDIATE);
+        const int currentVersion = ReadSchemaVersion(database);
         if (currentVersion > SCHEMA_VERSION)
             throw std::runtime_error("Database schema is newer than this Magindex build supports");
         if (currentVersion == SCHEMA_VERSION)
             return;
 
-        SQLite::Transaction transaction(database);
+        if (currentVersion == 1) {
+            database.exec("ALTER TABLE sets ADD COLUMN icon_svg_uri TEXT NOT NULL DEFAULT ''");
+            database.exec(std::format("PRAGMA user_version = {}", SCHEMA_VERSION));
+            transaction.commit();
+            return;
+        }
 
         //Cards table
         database.exec(R"sql(
@@ -166,7 +177,8 @@ namespace {
                 code TEXT NOT NULL,
                 name TEXT NOT NULL,
                 released_at DATE NOT NULL,
-                set_type TEXT NOT NULL
+                set_type TEXT NOT NULL,
+                icon_svg_uri TEXT NOT NULL DEFAULT ''
             ) WITHOUT ROWID
         )sql");
 
@@ -389,11 +401,16 @@ namespace magindex::storage {
             case UpdateType::TotalReset:
                 break;
             case UpdateType::None:
+                if (cardChunk.cards.empty() && cardChunk.Sets.empty() &&
+                    (!cardChunk.SetCatalog.empty() || !cardChunk.SetIconSvgUris.empty()))
+                    break;
+                [[fallthrough]];
             default:
                 throw std::invalid_argument("Cannot store a batch with an invalid or empty update type");
         }
 
-        if (cardChunk.cards.empty() && cardChunk.Sets.empty() && updateType != UpdateType::TotalReset)
+        if (cardChunk.cards.empty() && cardChunk.Sets.empty() && cardChunk.SetCatalog.empty() &&
+            cardChunk.SetIconSvgUris.empty() && updateType != UpdateType::TotalReset)
             return;
 
         try {
@@ -421,10 +438,17 @@ namespace magindex::storage {
         )sql");
 
             SQLite::Statement upsertSet(database, R"sql(
-            INSERT INTO sets(set_id, code, name, released_at, set_type)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO sets(set_id, code, name, released_at, set_type, icon_svg_uri)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(set_id) DO UPDATE SET code=excluded.code, name=excluded.name,
-                released_at=excluded.released_at, set_type=excluded.set_type
+                released_at=COALESCE(NULLIF(excluded.released_at, ''), sets.released_at), set_type=excluded.set_type,
+                icon_svg_uri=COALESCE(NULLIF(excluded.icon_svg_uri, ''), sets.icon_svg_uri)
+            WHERE ? AND (
+                sets.code IS NOT excluded.code OR sets.name IS NOT excluded.name OR
+                (excluded.released_at <> '' AND sets.released_at IS NOT excluded.released_at) OR
+                sets.set_type IS NOT excluded.set_type OR
+                (excluded.icon_svg_uri <> '' AND sets.icon_svg_uri IS NOT excluded.icon_svg_uri)
+            )
         )sql");
 
             SQLite::Statement upsertPrinting(database, std::format(R"sql(
@@ -480,28 +504,43 @@ namespace magindex::storage {
             SQLite::Statement deleteSupertypes(database, "DELETE FROM supertypes WHERE card_id = ?");
             SQLite::Statement deleteSubtypes(database, "DELETE FROM subtypes WHERE card_id = ?");
             SQLite::Statement deletePrintingsFromSet(database, "DELETE FROM printings WHERE set_id = ?");
-            SQLite::Statement deleteSet(database, "DELETE FROM sets WHERE set_id = ?");
 
-            for (const OracleSet& set : cardChunk.Sets | std::views::values) {
-                if (updateType == UpdateType::PatchSets) {
-                    //Delete all printings with our sets.
-                    deletePrintingsFromSet.bind(1, set.Id);
-                    deletePrintingsFromSet.exec();
-                    deletePrintingsFromSet.reset();
-
-                    //Delete the set that we have already
-                    deleteSet.bind(1, set.Id);
-                    deleteSet.exec();
-                    deleteSet.reset();
-                }
-
+            const auto storeSet = [&](const OracleSet& set, const std::string& releasedAt, bool replaceMetadata) {
                 upsertSet.bind(1, set.Id);
                 upsertSet.bind(2, set.Code);
                 upsertSet.bind(3, set.Name);
-                upsertSet.bind(4, FormatDate(set.ReleasedAt));
+                upsertSet.bind(4, releasedAt);
                 upsertSet.bind(5, set.Type);
+                upsertSet.bind(6, set.IconSvgUri);
+                upsertSet.bind(7, replaceMetadata);
                 upsertSet.exec();
                 Reset(upsertSet);
+            };
+
+            for (const OracleSet& set : cardChunk.Sets | std::views::values) {
+                if (updateType == UpdateType::PatchSets) {
+                    deletePrintingsFromSet.bind(1, set.Id);
+                    deletePrintingsFromSet.exec();
+                    Reset(deletePrintingsFromSet);
+                }
+                // A card patch can introduce a set. Its printing date may differ from the tracked set date.
+                storeSet(set, FormatDate(set.ReleasedAt), updateType != UpdateType::PatchCards);
+            }
+
+            for (const OracleSet& set : cardChunk.SetCatalog)
+                storeSet(set, set.ReleasedAt.ok() ? FormatDate(set.ReleasedAt) : std::string{}, true);
+
+            if (!cardChunk.SetIconSvgUris.empty()) {
+                SQLite::Statement updateSetIcon(database,
+                    "UPDATE sets SET icon_svg_uri = ?1 WHERE set_id = ?2 AND icon_svg_uri <> ?1");
+                for (const auto& [setId, iconSvgUri] : cardChunk.SetIconSvgUris) {
+                    if (iconSvgUri.empty())
+                        continue;
+                    updateSetIcon.bind(1, iconSvgUri);
+                    updateSetIcon.bind(2, setId);
+                    updateSetIcon.exec();
+                    Reset(updateSetIcon);
+                }
             }
 
             for (const OracleCard & card: cardChunk.cards | std::views::values) {
@@ -700,19 +739,57 @@ namespace magindex::storage {
         }
     }
 
-    void SQLiteStorage::GetAllTrackedSets(std::map<std::string, std::uint64_t> &OUTTrackedSets) {
+    void SQLiteStorage::GetAllTrackedSets(std::map<std::string, types::OracleSet> &OUTTrackedSets) {
         try {
             SQLite::Statement query(impl_->database,
-                "SELECT set_id, COUNT(*) FROM printings GROUP BY set_id ORDER BY set_id");
-            std::map<std::string, std::uint64_t> results;
+                "SELECT s.set_id, s.code, s.name, s.released_at, s.set_type, "
+                "(SELECT COUNT(*) FROM printings p WHERE p.set_id=s.set_id), s.icon_svg_uri "
+                "FROM sets s ORDER BY s.set_id");
+            std::map<std::string, types::OracleSet> results;
             while (query.executeStep()) {
-                results.emplace(query.getColumn(0).getString(),
-                                static_cast<std::uint64_t>(query.getColumn(1).getInt64()));
+                const std::string setId = query.getColumn(0).getString();
+                const std::string releasedAt = query.getColumn(3).getString();
+                std::chrono::year_month_day date{};
+                if (!releasedAt.empty()) {
+                    date = std::chrono::year_month_day{
+                        std::chrono::year{std::stoi(releasedAt.substr(0, 4))},
+                        std::chrono::month{static_cast<unsigned>(std::stoi(releasedAt.substr(5, 2)))},
+                        std::chrono::day{static_cast<unsigned>(std::stoi(releasedAt.substr(8, 2)))}
+                    };
+                }
+                types::OracleSet set{setId, query.getColumn(1).getString(), query.getColumn(2).getString(),
+                                     date, query.getColumn(4).getString()};
+                set.PrintingCount = static_cast<std::uint64_t>(query.getColumn(5).getInt64());
+                set.IconSvgUri = query.getColumn(6).getString();
+                results.emplace(setId, std::move(set));
             }
             OUTTrackedSets = std::move(results);
         } catch (const std::exception &error) {
             throw std::runtime_error(std::string("Failed to read tracked sets from SQLite: ") + error.what());
         }
+    }
+
+    std::vector<std::string> SQLiteStorage::GetSetTypes() {
+        SQLite::Statement query(impl_->database, "SELECT DISTINCT set_type FROM sets ORDER BY set_type");
+        std::vector<std::string> setTypes;
+        while (query.executeStep())
+            setTypes.push_back(query.getColumn(0).getString());
+        return setTypes;
+    }
+
+    types::TreatmentTags SQLiteStorage::GetTreatmentTags() {
+        SQLite::Statement query(impl_->database, R"sql(
+            SELECT DISTINCT 0 AS category, promo_type AS tag FROM promo_types WHERE trim(promo_type) <> ''
+            UNION ALL
+            SELECT DISTINCT 1, effect FROM frame_effects WHERE trim(effect) <> ''
+            ORDER BY category, tag
+        )sql");
+        types::TreatmentTags treatments;
+        while (query.executeStep()) {
+            auto &tags = query.getColumn(0).getInt() == 0 ? treatments.PromoTypes : treatments.FrameEffects;
+            tags.push_back(query.getColumn(1).getString());
+        }
+        return treatments;
     }
 
     types::QueryPage SQLiteStorage::QueryForCards(const CardQuery &query, types::PageRequest page) {
@@ -722,22 +799,43 @@ namespace magindex::storage {
         if (page.Offset > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()))
             throw std::invalid_argument("Query page offset is too large");
 
-        std::string fromWhere = "FROM cards c JOIN printings p ON p.oracle_id=c.oracle_id WHERE 1=1";
+        std::string printingFilter;
+        std::vector<QueryValue> printingValues;
+        if (!query.Sets().empty()) {
+            printingFilter += " AND s.code COLLATE NOCASE IN (";
+            for (std::size_t i = 0; i < query.Sets().size(); ++i) {
+                if (i) printingFilter += ",";
+                printingFilter += "?";
+                printingValues.emplace_back(query.Sets()[i]);
+            }
+            printingFilter += ")";
+        }
+        if (!query.ExcludedSetTypes().empty()) {
+            printingFilter += " AND s.set_type NOT IN (";
+            for (std::size_t i = 0; i < query.ExcludedSetTypes().size(); ++i) {
+                if (i) printingFilter += ",";
+                printingFilter += "?";
+                printingValues.emplace_back(query.ExcludedSetTypes()[i]);
+            }
+            printingFilter += ")";
+        }
+        if (!query.Rarities().empty()) {
+            printingFilter += " AND p.rarity IN (";
+            for (std::size_t i = 0; i < query.Rarities().size(); ++i) {
+                if (i) printingFilter += ",";
+                printingFilter += "?";
+                printingValues.emplace_back(RarityText(query.Rarities()[i]));
+            }
+            printingFilter += ")";
+        }
+
+        std::string fromWhere = "FROM cards c WHERE 1=1";
         std::vector<QueryValue> values;
         if (!query.Name().empty()) {
             fromWhere += " AND (instr(lower(c.name),lower(?))>0 OR EXISTS "
                          "(SELECT 1 FROM card_faces f WHERE f.card_id=c.oracle_id AND instr(lower(f.name),lower(?))>0))";
             values.emplace_back(query.Name());
             values.emplace_back(query.Name());
-        }
-        if (!query.Sets().empty()) {
-            std::string condition = "(";
-            for (std::size_t i=0;i<query.Sets().size();++i) {
-                if (i) condition += " OR ";
-                condition += "EXISTS (SELECT 1 FROM sets sx WHERE sx.set_id=p.set_id AND (lower(sx.code)=lower(?) OR sx.set_id=?))";
-                values.emplace_back(query.Sets()[i]); values.emplace_back(query.Sets()[i]);
-            }
-            fromWhere += " AND " + condition + ")";
         }
         AddNumericConditions(fromWhere, values, query.Power(), "c.power_numeric", "power_numeric");
         AddNumericConditions(fromWhere, values, query.Toughness(), "c.toughness_numeric", "toughness_numeric");
@@ -786,50 +884,40 @@ namespace magindex::storage {
                          "WHERE f.card_id=c.oracle_id AND instr(f.mana_cost,?)>0))";
             values.emplace_back(symbol->GetManaSymbolString()); values.emplace_back(symbol->GetManaSymbolString());
         }
-        if (!query.Rarities().empty()) {
-            fromWhere += " AND p.rarity IN (";
-            for (std::size_t i=0;i<query.Rarities().size();++i) {
-                if (i) fromWhere += ",";
-                fromWhere += "?"; values.emplace_back(RarityText(query.Rarities()[i]));
-            }
-            fromWhere += ")";
-        }
 
-        std::string printingFilter;
-        std::vector<QueryValue> printingValues;
-        if (!query.Sets().empty()) {
-            printingFilter += " AND (";
-            for (std::size_t i=0;i<query.Sets().size();++i) {
-                if (i) printingFilter += " OR ";
-                printingFilter += "(lower(s.code)=lower(?) OR s.set_id=?)";
-                printingValues.emplace_back(query.Sets()[i]); printingValues.emplace_back(query.Sets()[i]);
-            }
-            printingFilter += ")";
-        }
-        if (!query.Rarities().empty()) {
-            printingFilter += " AND p.rarity IN (";
-            for (std::size_t i=0;i<query.Rarities().size();++i) {
-                if (i) printingFilter += ",";
-                printingFilter += "?"; printingValues.emplace_back(RarityText(query.Rarities()[i]));
-            }
-            printingFilter += ")";
-        }
+        const bool filterBySet = !query.Sets().empty() || !query.ExcludedSetTypes().empty();
+        const std::string printingFrom = "FROM printings p JOIN sets s ON s.set_id=p.set_id";
+        // Test for a matching printing after the card filters so each qualifying card is counted once.
+        fromWhere += " AND EXISTS (SELECT 1 ";
+        fromWhere += filterBySet ? printingFrom : "FROM printings p";
+        fromWhere += " WHERE p.oracle_id=c.oracle_id" + printingFilter + ")";
+        values.insert(values.end(), printingValues.begin(), printingValues.end());
 
         try {
             SQLite::Database &database = impl_->database;
             types::QueryPage result;
             result.Page = page;
-            SQLite::Statement count(database, "SELECT COUNT(DISTINCT c.oracle_id) " + fromWhere);
+            SQLite::Statement count(database, "SELECT COUNT(*) " + fromWhere);
             BindQueryValues(count, values);
             if (count.executeStep()) result.TotalCards = static_cast<std::uint64_t>(count.getColumn(0).getInt64());
 
-            SQLite::Statement idsQuery(database,
-                "SELECT oracle_id FROM (SELECT DISTINCT c.oracle_id,lower(c.name) AS sort_name " + fromWhere +
-                ") matched_cards ORDER BY sort_name,oracle_id LIMIT ? OFFSET ?");
+            const bool rankNameMatches = !query.Name().empty();
+            std::string idsSql = "SELECT c.oracle_id " + fromWhere + " ORDER BY ";
+            if (rankNameMatches) {
+                idsSql += "CASE WHEN instr(lower(c.name),lower(?))>0 THEN instr(lower(c.name),lower(?)) "
+                          "ELSE COALESCE((SELECT MIN(instr(lower(f.name),lower(?))) FROM card_faces f "
+                          "WHERE f.card_id=c.oracle_id AND instr(lower(f.name),lower(?))>0),2147483647) END,";
+            }
+            idsSql += "lower(c.name),c.oracle_id LIMIT ? OFFSET ?";
+            SQLite::Statement idsQuery(database, idsSql);
             BindQueryValues(idsQuery, values);
-            const int pagingIndex = static_cast<int>(values.size()) + 1;
+            int pagingIndex = 1 + static_cast<int>(values.size());
+            if (rankNameMatches) {
+                for (int i = 0; i < 4; ++i)
+                    idsQuery.bind(pagingIndex++, query.Name());
+            }
             idsQuery.bind(pagingIndex, static_cast<int>(page.Limit));
-            idsQuery.bind(pagingIndex+1, static_cast<std::int64_t>(page.Offset));
+            idsQuery.bind(pagingIndex + 1, static_cast<std::int64_t>(page.Offset));
             std::vector<std::string> ids;
             while (idsQuery.executeStep()) ids.push_back(idsQuery.getColumn(0).getString());
 
@@ -849,8 +937,8 @@ namespace magindex::storage {
             SQLite::Statement printsStmt(database,
                 "SELECT p.scryfall_id,p.lang,p.collector_number,p.flavor_name,p.artist,p.frame,p.border_color,"
                 "p.digital,p.full_art,p.oversized,p.promo,p.textless,p.reprint,p.rarity,p.image_small,p.image_normal,"
-                "s.set_id,s.code,s.name,s.set_type,s.released_at FROM printings p JOIN sets s ON s.set_id=p.set_id "
-                "WHERE p.oracle_id=? " + printingFilter +
+                "s.set_id,s.code,s.name,s.set_type,s.icon_svg_uri " + printingFrom +
+                " WHERE p.oracle_id=?" + printingFilter +
                 " ORDER BY s.released_at,s.code,p.collector_number,p.scryfall_id");
             SQLite::Statement finishesStmt(database,"SELECT finish FROM finishes WHERE printing_id=? ORDER BY finish");
             SQLite::Statement effectsStmt(database,"SELECT effect FROM frame_effects WHERE printing_id=? ORDER BY effect");
@@ -911,8 +999,7 @@ namespace magindex::storage {
                 loadStrings(subsStmt,oracleId,[&](std::string v){card.SubTypes.insert(std::move(v));});
 
                 printsStmt.bind(1,oracleId);
-                int filterIndex=2;
-                for(const auto &v:printingValues) std::visit([&](const auto &item){printsStmt.bind(filterIndex++,item);},v);
+                BindQueryValues(printsStmt, printingValues, 2);
                 while(printsStmt.executeStep()) {
                     auto pc=[&](int i){return printsStmt.getColumn(i);};
                     types::Printing p;
@@ -936,6 +1023,7 @@ namespace magindex::storage {
                     p.SetCode=pc(17).getString();
                     p.SetName=pc(18).getString();
                     p.SetType=pc(19).getString();
+                    p.SetIconSvgUri=pc(20).getString();
 
                     loadStrings(finishesStmt,p.Id,[&](std::string v){p.Finishes.push_back(std::move(v));});
                     loadStrings(effectsStmt,p.Id,[&](std::string v){p.FrameEffects.push_back(std::move(v));});

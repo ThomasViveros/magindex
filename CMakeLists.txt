@@ -35,3 +35,22 @@ target_link_libraries(Magindex
         SQLiteCpp
         ZLIB::ZLIB
 )
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(MagindexTests
+            tests/magindex_tests.cpp)
+    target_link_libraries(MagindexTests PRIVATE Magindex)
+    add_test(NAME MagindexTests COMMAND MagindexTests)
+endif()
+
+find_package(Doxygen QUIET)
+if(DOXYGEN_FOUND)
+    add_custom_target(MagindexDocs
+            COMMAND ${DOXYGEN_EXECUTABLE} ${PROJECT_SOURCE_DIR}/Doxyfile
+            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+            COMMENT "Generating Magindex API documentation"
+            VERBATIM)
+else()
+    message(STATUS "Doxygen was not found; the MagindexDocs target is unavailable")
+endif()

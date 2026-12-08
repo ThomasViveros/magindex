@@ -1,6 +1,7 @@
 #include "update_service.h"
 
 #include <map>
+#include <set>
 #include <stdexcept>
 
 #include "api/api_interface.h"
@@ -14,13 +15,16 @@ namespace magindex::api::detail {
     UpdateService::UpdateService(Context& context, std::filesystem::path environmentPath)
         : context_(context), environmentPath_(std::move(environmentPath)) {}
 
-    void UpdateService::Update(const std::set<std::string>& setTypesToIgnore) {
+    void UpdateService::Update() {
+        std::map<std::string, magindex::types::OracleSet> trackedSetMetadata;
+        context_.GetTrackedSets(trackedSetMetadata);
         std::map<std::string, std::uint64_t> trackedSets;
-        context_.GetTrackedSets(trackedSets);
+        for (const auto& [setId, set] : trackedSetMetadata)
+            trackedSets.emplace(setId, set.PrintingCount);
 
         importer::ScryfallImporter importer;
         const importer::ImportResult result = importer.ImportCardsForUpdate(
-            environmentPath_, trackedSets, setTypesToIgnore);
+            environmentPath_, trackedSets);
         ProcessAndStore(result);
     }
 
@@ -49,18 +53,24 @@ namespace magindex::api::detail {
 
     void UpdateService::ProcessAndStore(const importer::ImportResult& importResult,
                                         std::optional<std::string> expectedOracleId) {
-        if (importResult.Type() == UpdateType::None)
+        if (importResult.Type() == UpdateType::None && importResult.Sets().empty())
             return;
 
         storage::CardChunk cardChunk;
+        cardChunk.SetCatalog.reserve(importResult.Sets().size());
+        for (const auto& metadata : importResult.Sets()) {
+            auto& set = cardChunk.SetCatalog.emplace_back(metadata.id, metadata.code, metadata.name,
+                                                         metadata.releasedAt, metadata.setType);
+            set.IconSvgUri = metadata.iconSvgUri;
+        }
         processor::ScryfallProcessor processor;
         switch (importResult.Type()) {
             case UpdateType::None:
-                return;
+                break;
             case UpdateType::PatchCards:
                 if (!std::holds_alternative<importer::PatchCards>(importResult.Data()))
                     throw std::logic_error("Import result type does not match its patch-card payload");
-                processor.ProcessCardsPatch(importResult.InstallFilePath(), cardChunk.cards);
+                processor.Process(importResult.InstallFilePath(), {}, cardChunk.cards, cardChunk.Sets);
                 break;
             case UpdateType::PatchSets: {
                 const auto* patch = std::get_if<importer::PatchSets>(&importResult.Data());

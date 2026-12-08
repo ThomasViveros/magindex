@@ -1,34 +1,28 @@
 #pragma once
 
+/** \file bulk_metadata.h \brief Scryfall bulk-data response metadata. */
+
 #include <string>
 #include <cstdint>
 
 namespace magindex::importer {
 
-
-    /* GET: https://api.scryfall.com/bulk-data/default-cards
+    /**
+     * \brief Metadata needed to download a Scryfall bulk-data file.
      *
-     *
-    * "object": "bulk_data",
-      "id": "e2ef41e3-5778-4bc2-af3f-78eca4dd9c23",
-      "type": "default_cards",
-      "updated_at": "2026-10-30T21:06:04.129+00:00",
-      "uri": "https://api.scryfall.com/bulk-data/e2ef41e3-5778-4bc2-af3f-78eca4dd9c23",
-      "name": "Default Cards",
-      "description": "A JSON file containing every card object on Scryfall in English or the printed language if the card is only available in one language.",
-      "jsonl_download_uri": "https://data.scryfall.io/default-cards/default-cards-20261030210604.jsonl.gz",
-      "compressed_size": 80615941
+     * The importer currently requests the `default_cards` file. Scryfall returns
+     * this metadata from its bulk-data endpoint before the compressed JSONL file
+     * is downloaded.
      */
-
     struct BulkMetadata {
-        std::string id;
-        std::string type;
-        std::string name;
-        std::string updated_at;
+        std::string id; ///< Scryfall bulk-data object ID.
+        std::string type; ///< Machine-readable bulk-data type.
+        std::string name; ///< Human-readable bulk-data name.
+        std::string updated_at; ///< Upstream update timestamp as returned by Scryfall.
 
-        std::string jsonl_download_uri;
+        std::string jsonl_download_uri; ///< URI of the compressed JSONL data file.
 
-        std::uint64_t compressed_size = 0;
+        std::uint64_t compressed_size = 0; ///< Compressed file size in bytes.
     };
 
 }

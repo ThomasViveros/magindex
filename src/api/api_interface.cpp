@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iomanip>
 #include <ios>
 #include <mutex>
 #include <new>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -97,6 +99,7 @@ namespace {
             setter(std::move(values));
         };
         parseStrings("sets", [&](auto values) { query.SetsParam(std::move(values)); });
+        parseStrings("exclude_set_types", [&](auto values) { query.ExcludeSetTypesParam(std::move(values)); });
         parseStrings("supertypes", [&](auto values) { query.SupertypesParam(std::move(values)); });
         parseStrings("subtypes", [&](auto values) { query.SubtypesParam(std::move(values)); });
 
@@ -118,6 +121,11 @@ namespace {
             else if (op == "including") colorOp = Including;
             else throw std::invalid_argument("Color op must be 'exactly', 'at_most', or 'including'");
             Colors colors = NA;
+
+            if (filter["colors"].empty()) {
+                colors = Color::Colorless;
+            }
+
             for (const auto &item : filter["colors"]) {
                 if (!item.is_string() || item.get<std::string>().size() != 1)
                     throw std::invalid_argument("Color entries must be one-letter strings C/W/U/B/R/G");
@@ -219,6 +227,7 @@ namespace {
             {"promo", printing.Promo}, {"rarity", printing.Rarity},
             {"reprint", printing.Reprint}, {"set_id", printing.SetId}, {"set_code", printing.SetCode},
             {"set_name", printing.SetName}, {"set_type", printing.SetType},
+            {"set_icon_svg_uri", printing.SetIconSvgUri},
             {"textless", printing.Textless}, {"faces", std::move(faces)}};
     }
 
@@ -236,21 +245,14 @@ namespace {
             {"faces", std::move(faces)}, {"printings", std::move(printings)}};
     }
 
-    void ParseSetTypesToIgnore(const json& object, std::set<std::string>& OUTSetTypesToIgnore) {
-        if (!object.is_object())
-            throw std::invalid_argument("ignore_set_type_json must contain a JSON object");
-
-        const auto types = object.find("SetTypesToIgnore");
-        if (types == object.end())
-            return;
-        if (!types->is_array())
-            throw std::invalid_argument("'SetTypesToIgnore' must be an array of strings");
-
-        for (const auto& setType : *types) {
-            if (!setType.is_string())
-                throw std::invalid_argument("Every 'SetTypesToIgnore' entry must be a string");
-            OUTSetTypesToIgnore.insert(setType.get<std::string>());
-        }
+    void WriteJsonResult(const json& result, char** outResult, size_t* outSize) {
+        const std::string output = result.dump();
+        auto* buffer = static_cast<char*>(std::malloc(output.size() + 1));
+        if (!buffer)
+            throw std::bad_alloc();
+        std::memcpy(buffer, output.c_str(), output.size() + 1);
+        *outResult = buffer;
+        *outSize = output.size();
     }
 
     MagindexStatus StatusForException(const std::exception &error) {
@@ -295,9 +297,19 @@ namespace magindex::api {
         return impl_->storage.QueryForCards(query, page);
     }
 
-    void Context::GetTrackedSets(std::map<std::string, uint64_t>& OUTTrackedSets) {
+    void Context::GetTrackedSets(std::map<std::string, types::OracleSet>& OUTTrackedSets) {
         std::lock_guard lock(impl_->mutex);
         impl_->storage.GetAllTrackedSets(OUTTrackedSets);
+    }
+
+    std::vector<std::string> Context::GetSetTypes() {
+        std::lock_guard lock(impl_->mutex);
+        return impl_->storage.GetSetTypes();
+    }
+
+    types::TreatmentTags Context::GetTreatmentTags() {
+        std::lock_guard lock(impl_->mutex);
+        return impl_->storage.GetTreatmentTags();
     }
 
     void Context::StoreCards(const storage::CardChunk& CardChunk, ::UpdateType updateType) {
@@ -334,7 +346,7 @@ extern "C" MagindexStatus magindex_open(const char* magindex_path_utf8, const ch
         return MAGINDEX_STATUS_INVALID_ARGUMENT;
     }
     try {
-        *out_handle = new MagindexHandle(std::filesystem::path(magindex_path_utf8), std::filesystem::path(database_path_utf8));
+        *out_handle = new MagindexHandle(std::filesystem::path(magindex_path_utf8), std::filesystem::path(std::string(database_path_utf8)));
         lastOpenError.clear();
         return MAGINDEX_STATUS_OK;
     } catch (const std::exception &error) {
@@ -350,7 +362,7 @@ extern "C" void magindex_close(MagindexHandle *handle) {
     delete handle;
 }
 
-extern "C" MagindexStatus magindex_update(MagindexHandle* handle, const char *ignore_set_type_json) {
+extern "C" MagindexStatus magindex_update(MagindexHandle* handle) {
     if (!handle) return MAGINDEX_STATUS_INVALID_ARGUMENT;
     std::unique_lock<std::mutex> operationLock;
     try {
@@ -359,13 +371,7 @@ extern "C" MagindexStatus magindex_update(MagindexHandle* handle, const char *ig
             std::lock_guard errorLock(handle->mutex);
             handle->lastError.clear();
         }
-        std::set<std::string> setTypesToIgnore;
-        if (ignore_set_type_json && ignore_set_type_json[0] != '\0') {
-            const json parsed = json::parse(ignore_set_type_json);
-            ParseSetTypesToIgnore(parsed, setTypesToIgnore);
-        }
-
-        handle->updateService.Update(setTypesToIgnore);
+        handle->updateService.Update();
         {
             std::lock_guard errorLock(handle->mutex);
             handle->lastError.clear();
@@ -486,13 +492,7 @@ extern "C" MagindexStatus magindex_query_json(MagindexHandle *handle, const char
         json result = {{"total_cards", pageResult.TotalCards}, {"offset", pageResult.Page.Offset},
                        {"limit", pageResult.Page.Limit}, {"has_more", pageResult.HasMore()},
                        {"cards", std::move(cards)}};
-        const std::string output = result.dump();
-        auto *buffer = static_cast<char *>(std::malloc(output.size() + 1));
-        if (!buffer) throw std::bad_alloc();
-        std::memcpy(buffer, output.data(), output.size());
-        buffer[output.size()] = '\0';
-        *out_result_json = buffer;
-        *out_result_size = output.size();
+        WriteJsonResult(result, out_result_json, out_result_size);
         {
             std::lock_guard errorLock(handle->mutex);
             handle->lastError.clear();
@@ -506,6 +506,92 @@ extern "C" MagindexStatus magindex_query_json(MagindexHandle *handle, const char
     } catch (...) {
         std::lock_guard lock(handle->mutex);
         handle->lastError = "Unknown error while querying Magindex";
+        return MAGINDEX_STATUS_INTERNAL_ERROR;
+    }
+}
+
+extern "C" MagindexStatus magindex_get_tracked_sets_json(MagindexHandle *handle,
+                                                            char **out_result_json,
+                                                            size_t *out_result_size) {
+    if (out_result_json) *out_result_json = nullptr;
+    if (out_result_size) *out_result_size = 0;
+    if (!handle || !out_result_json || !out_result_size) return MAGINDEX_STATUS_INVALID_ARGUMENT;
+    try {
+        std::map<std::string, magindex::types::OracleSet> trackedSets;
+        handle->context.GetTrackedSets(trackedSets);
+        json result = json::object();
+        for (const auto &[setId, set] : trackedSets) {
+            std::string releasedAt;
+            if (set.ReleasedAt.ok()) {
+                std::ostringstream date;
+                date << std::setfill('0') << std::setw(4) << static_cast<int>(set.ReleasedAt.year()) << '-'
+                     << std::setw(2) << static_cast<unsigned>(set.ReleasedAt.month()) << '-'
+                     << std::setw(2) << static_cast<unsigned>(set.ReleasedAt.day());
+                releasedAt = date.str();
+            }
+            result[setId] = {{"id", set.Id}, {"code", set.Code}, {"name", set.Name},
+                             {"released_at", releasedAt}, {"set_type", set.Type},
+                             {"icon_svg_uri", set.IconSvgUri},
+                             {"printing_count", set.PrintingCount}};
+        }
+
+        WriteJsonResult(result, out_result_json, out_result_size);
+        {
+            std::lock_guard errorLock(handle->mutex);
+            handle->lastError.clear();
+        }
+        return MAGINDEX_STATUS_OK;
+    } catch (const std::exception &error) {
+        std::lock_guard lock(handle->mutex);
+        handle->lastError = error.what();
+        return StatusForException(error);
+    } catch (...) {
+        std::lock_guard lock(handle->mutex);
+        handle->lastError = "Unknown error while reading tracked sets";
+        return MAGINDEX_STATUS_INTERNAL_ERROR;
+    }
+}
+
+extern "C" MagindexStatus magindex_get_set_types_json(MagindexHandle *handle,
+                                                      char **out_result_json, size_t *out_result_size) {
+    if (out_result_json) *out_result_json = nullptr;
+    if (out_result_size) *out_result_size = 0;
+    if (!handle || !out_result_json || !out_result_size) return MAGINDEX_STATUS_INVALID_ARGUMENT;
+    try {
+        WriteJsonResult(handle->context.GetSetTypes(), out_result_json, out_result_size);
+        std::lock_guard lock(handle->mutex);
+        handle->lastError.clear();
+        return MAGINDEX_STATUS_OK;
+    } catch (const std::exception &error) {
+        std::lock_guard lock(handle->mutex);
+        handle->lastError = error.what();
+        return StatusForException(error);
+    } catch (...) {
+        std::lock_guard lock(handle->mutex);
+        handle->lastError = "Unknown error while reading set types";
+        return MAGINDEX_STATUS_INTERNAL_ERROR;
+    }
+}
+
+extern "C" MagindexStatus magindex_get_treatment_tags_json(MagindexHandle *handle,
+                                                           char **out_result_json, size_t *out_result_size) {
+    if (out_result_json) *out_result_json = nullptr;
+    if (out_result_size) *out_result_size = 0;
+    if (!handle || !out_result_json || !out_result_size) return MAGINDEX_STATUS_INVALID_ARGUMENT;
+    try {
+        const auto tags = handle->context.GetTreatmentTags();
+        WriteJsonResult(json{{"promo_types", tags.PromoTypes}, {"frame_effects", tags.FrameEffects}},
+                        out_result_json, out_result_size);
+        std::lock_guard lock(handle->mutex);
+        handle->lastError.clear();
+        return MAGINDEX_STATUS_OK;
+    } catch (const std::exception &error) {
+        std::lock_guard lock(handle->mutex);
+        handle->lastError = error.what();
+        return StatusForException(error);
+    } catch (...) {
+        std::lock_guard lock(handle->mutex);
+        handle->lastError = "Unknown error while reading treatment tags";
         return MAGINDEX_STATUS_INTERNAL_ERROR;
     }
 }

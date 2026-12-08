@@ -1,0 +1,196 @@
+/**
+\mainpage Magindex
+
+\brief A local Magic: The Gathering card database and query library.
+
+Magindex downloads card data from Scryfall, stores it in a local SQLite database,
+and provides synchronous query APIs over Oracle cards and their printings. The
+library is written in C++20 and also exposes a C-compatible interface for use by
+applications written in other languages.
+
+\section overview_sec How it fits together
+
+The update service sequences network access, data conversion, and persistence:
+
+\code
+ScryfallImporter -> ImportResult -> ScryfallProcessor -> CardChunk
+\endcode
+
+The importer retrieves JSONL card data or a compressed bulk file. The processor
+converts records into `OracleCard`, `Printing`, and `OracleSet` values. The
+batch returns to `UpdateService`, which stores it through `Context` and
+`SQLiteStorage` in a transaction. Query calls go through `Context` to
+`SQLiteStorage` and return one Oracle-card record with the printings selected by
+the query's set, set-type exclusion, and rarity filters.
+
+\section build_sec Build and generate documentation
+
+Magindex uses CMake and vcpkg. Its dependencies are libcurl, nlohmann-json,
+SQLiteCpp, SQLite, and zlib. Configure and build from the repository root:
+
+\code{.sh}
+cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="C:/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake"
+cmake --build build
+ctest --test-dir build --output-on-failure
+\endcode
+
+Install Doxygen and reconfigure CMake to enable the optional documentation
+target. Then run:
+
+\code{.sh}
+cmake --build build --target MagindexDocs
+\endcode
+
+The HTML reference is written to `build/doxygen/html/index.html`.
+
+\section interfaces_sec Public interfaces
+
+\subsection c_api_sec C API
+
+Include `api/api_interface.h` from C or C++. Open one handle for a database,
+perform queries or updates through that handle, and close it when finished.
+`magindex_open` takes a writable environment directory for importer files and a
+path naming the SQLite database file. Update and patch calls are synchronous and
+may perform network requests.
+
+Example:
+
+\code{.c}
+#include "api/api_interface.h"
+
+int main(void) {
+    MagindexHandle *handle = NULL;
+    MagindexStatus status = magindex_open("./magindex-cache", "./cards.sqlite", &handle);
+    if (status != MAGINDEX_STATUS_OK) {
+        return 1;
+    }
+
+    const char query[] = "{\"name\":\"lightning bolt\",\"limit\":10}";
+    char *result_json = NULL;
+    size_t result_size = 0;
+    status = magindex_query_json(handle, query, &result_json, &result_size);
+    if (status == MAGINDEX_STATUS_OK) {
+        // Parse result_json using the JSON library of the calling application.
+        magindex_free_string(result_json);
+    }
+
+    magindex_close(handle);
+    return status == MAGINDEX_STATUS_OK ? 0 : 1;
+}
+\endcode
+
+The returned query buffer is NUL-terminated and owned by Magindex. Its reported
+size excludes the NUL byte; release it with `magindex_free_string`. The JSON
+result contains `total_cards`, `offset`, `limit`, `has_more`, and `cards`.
+
+Use `magindex_get_tracked_sets_json` to read the set metadata and locally stored
+printing counts. It returns a JSON object keyed by Scryfall set ID; each value
+contains `id`, `code`, `name`, `released_at`, `set_type`, `icon_svg_uri`, and
+`printing_count`. Card query printings expose the same URI as `set_icon_svg_uri`.
+The URI is an empty string until set icon metadata is available.
+An empty database returns `{}`. The returned buffer uses the same ownership
+and size rules as the query buffer.
+
+Use `magindex_get_set_types_json` to populate a set-type picker. It returns
+distinct set types in alphabetical order, for example `["expansion","token"]`.
+It reads the local catalog and returns `[]` before the first import. Free the
+buffer with `magindex_free_string`.
+
+Use `magindex_get_last_error` to retrieve a diagnostic after an operation fails.
+Call it with a null buffer and zero capacity first to get the required size,
+then call it again with a buffer of at least that size. The required size
+includes the terminating NUL.
+
+\subsection cpp_api_sec C++ API
+
+Include `api/api_interface.h` and use `magindex::api::Context` to query or manage
+the SQLite database directly. This interface does not perform Scryfall updates;
+the C API update and patch functions coordinate importing, processing, and
+storage.
+
+\code{.cpp}
+#include "api/api_interface.h"
+
+magindex::api::Context context{"./cards.sqlite"};
+magindex::types::CardQuery query;
+query.NameParam("lightning bolt");
+query.ExcludeSetTypesParam({"digital", "token"});
+const auto page = context.Query(query, magindex::types::PageRequest{0, 10});
+const auto setTypes = context.GetSetTypes();
+\endcode
+
+Calls are synchronous. A `Context` serializes its own database operations and
+owns its SQLite connection. Do not use a handle or context after it has been
+closed or destroyed.
+
+\section query_sec Query JSON
+
+`magindex_query_json` accepts a UTF-8 JSON object. All filters are optional.
+
+| Field | Shape | Meaning |
+| --- | --- | --- |
+| `name` | string | ASCII-case-insensitive substring of the Oracle-card or face name. |
+| `sets` | string array | Scryfall set codes, matched case-insensitively. Matching printings are returned. |
+| `exclude_set_types` | string array | Hide printings with any of these exact set type values. Omit the field or pass `[]` to show all set types. |
+| `supertypes`, `subtypes` | string arrays | Require each listed type on the Oracle card or one of its faces. |
+| `mana_symbols` | string array | Require each listed mana token, such as `"{W}"` or `"{2/W}"`. |
+| `rarities` | string array | Limit matching and returned printings to `common`, `uncommon`, `rare`, or `mythic`. |
+| `power`, `toughness`, `loyalty`, `defense`, `cmc` | arrays of numeric clauses | Compare the card or its faces with integer values. |
+| `colors` | object | Use `op` (`exactly`, `at_most`, or `including`) and a `colors` array of `C`, `W`, `U`, `B`, `R`, or `G`; an empty array denotes colorless. |
+| `legalities` | object | Map format names to `legal`, `banned`, or `not_legal`. |
+| `offset` | nonnegative integer | Zero-based result offset; defaults to `0`. |
+| `limit` | integer from 1 to 1000 | Page size; defaults to `50`. |
+
+A numeric clause has the form `{"op":">=","value":2,"logic":"and"}`.
+Supported operators are `>`, `>=`, `<`, `<=`, `=`, and `==`. `logic` is
+optional and defaults to `and`; accepted values are `and` and `or`. Numeric
+values are integers in the JSON API.
+
+Set, set-type exclusion, and rarity filters apply to the same printing. An
+Oracle card appears when at least one of its printings passes those filters
+and the card passes the other filters. `total_cards` counts distinct matching
+Oracle cards before pagination.
+
+\note Numeric comparisons check the Oracle-level value or any face value for
+each clause. On multi-face cards, separate clauses can therefore match different
+faces.
+
+\section updates_sec Updates and patches
+
+`magindex_update(handle)` stores Scryfall set metadata, including sets with
+zero published printings, and compares printing counts to select sets for an
+incremental refresh. Set visibility is configured with `exclude_set_types`
+on each card query. A larger refresh can use a
+Scryfall bulk file. `magindex_patch_set` refreshes a selected set, while
+`magindex_patch_card` refreshes printings for an Oracle ID. `magindex_clear`
+empties the database; a subsequent update starts from an untracked database.
+
+\note The automatic update check is based on set counts. It does not guarantee
+that same-count changes to card text, legality, or printing metadata will be
+detected. Use an explicit card or set patch when refreshing a known correction.
+
+\note The full data source is Scryfall's `default_cards` bulk file. Incremental
+refreshes and explicit patches use Scryfall card search with extras and
+variations enabled. Printing counts can differ between the search and bulk sources.
+
+\warning A reversible printing can have different Oracle IDs on its faces.
+The current storage model assigns a printing to one Oracle card, so this layout
+is not fully represented when patching by face identity.
+
+\section errors_sec Errors and status codes
+
+C functions return a `MagindexStatus`; they do not expose C++ exceptions. Use
+`magindex_get_last_error` for the associated diagnostic. Invalid arguments,
+database failures, query failures, I/O failures, and unexpected internal errors
+have separate status values. The C++ API reports failures through exceptions.
+
+\section reference_sec Reference
+
+- `magindex::api::Context` — synchronous C++ database access.
+- `MagindexHandle` and `MagindexStatus` — C handle and status definitions.
+- `magindex_query_json` — C JSON query entry point and buffer ownership.
+- `magindex_get_set_types_json` — set types in the local catalog.
+- `magindex_update`, `magindex_patch_set`, and `magindex_patch_card` — update operations.
+- `magindex::types::CardQuery` — C++ query builder.
+- `magindex::types::OracleCard` and `magindex::types::Printing` — result data model.
+*/
